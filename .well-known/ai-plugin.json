@@ -1,0 +1,17 @@
+{
+  "schema_version": "v1",
+  "name_for_human": "Monad Signal Oracle",
+  "name_for_model": "monad_signal_oracle",
+  "description_for_human": "On-chain Solana infrastructure regime oracle. Get structured market signals, sector health, and trade beneficiary suggestions — verified on Monad blockchain.",
+  "description_for_model": "Use this tool to query the Monad Signal Oracle for Solana DeFi infrastructure regime assessments. Returns structured signals for 6 sectors: routing/aggregation (Jupiter, Raydium, Orca), MEV/tx inclusion (Jito), RPC/data infra, perpetuals (Jupiter Perps, Drift), wallet execution, and developer tooling. The regime score indicates market conditions: 0=STAND_DOWN (baseline, no action), 1=WATCH_CLOSELY (early stress, monitor), 2=PREPARE (confirmed deviation, ready to act), 3=ENTER (high-conviction signal, trade beneficiary). Use get_regime for quick regime check. Use get_sector_signals for full sector breakdown. Use get_beneficiaries for current top trade candidates. All data is on-chain, signed by trusted oracle node, updated every 6 hours or on significant deviation. No sentiment data — fundamentals and technicals only.",
+  "auth": {
+    "type": "none"
+  },
+  "api": {
+    "type": "openapi",
+    "url": "https://api.monad-oracle.xyz/openapi.json"
+  },
+  "logo_url": "https://api.monad-oracle.xyz/logo.png",
+  "contact_email": "oracle@monad-oracle.xyz",
+  "legal_info_url": "https://api.monad-oracle.xyz/terms"
+}

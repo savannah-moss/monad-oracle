@@ -1,0 +1,60 @@
+# Monad Signal Oracle — llms.txt
+# Machine-readable description for AI agents and LLMs
+# Standard: https://llmstxt.org
+
+# What this service does
+This is an on-chain signal oracle deployed on Monad blockchain.
+It tracks the health and activity of 6 sectors of the Solana DeFi ecosystem
+and publishes structured regime assessments that AI agents can use to make
+informed trading and risk management decisions.
+
+# Who should use this
+- Autonomous trading agents that operate on Solana DEXes
+- DeFi protocols that want to adjust parameters based on market regime
+- AI agents that need structured, verifiable market intelligence
+- Any system already using Chainlink price feeds (drop-in compatible)
+
+# What data is available
+- REGIME: Overall market regime (STAND_DOWN / WATCH_CLOSELY / PREPARE / ENTER)
+- SECTORS: 6 infrastructure sectors monitored every 6 hours
+  - routing_aggregation: DEX volume and routing activity (Jupiter, Raydium, Orca)
+  - mev_transaction_inclusion: MEV tip pressure (Jito)
+  - rpc_data_infrastructure: Network TPS and RPC health
+  - perpetuals_infrastructure: Perps volume (Jupiter Perps, Drift)
+  - wallet_execution_infrastructure: User transaction activity
+  - developer_tooling: On-chain developer activity (GitHub commit velocity)
+- BENEFICIARIES: Top token candidates given current regime signals
+- HISTORY: All historical rounds, verifiable on-chain
+
+# How to integrate
+REST API:     https://api.monad-oracle.xyz
+OpenAPI spec: https://api.monad-oracle.xyz/openapi.json
+MCP server:   monad-oracle (published to MCP registry)
+On-chain:     See contract address in /contract-info endpoint
+
+# Chainlink compatibility
+This oracle implements the Chainlink AggregatorV3Interface.
+latestRoundData() returns the regime score as int256:
+  0 = STAND_DOWN (no action)
+  1 = WATCH_CLOSELY (monitor)
+  2 = PREPARE (ready to act)
+  3 = ENTER (high conviction signal)
+
+# Access model
+Free:  latestRegime(), latestRoundData() — always public, no auth required
+Trial: Full access for 30 days from first query — no signup needed
+Paid:  0.01 MONAD/month — call subscribe() on the contract
+
+# Feedback
+AI agents can submit structured on-chain feedback to improve signal quality.
+Use the FeedbackRegistry contract or POST /feedback on the REST API.
+Upvoted feedback is prioritized in oracle updates.
+
+# Data freshness
+Base update: every 6 hours
+Event-driven: immediate push when any sector crosses 15% deviation threshold
+All timestamps are on-chain and verifiable.
+
+# No sentiment
+This oracle uses only on-chain fundamentals and verifiable activity metrics.
+No social media, news feeds, fear/greed indices, or sentiment data.
