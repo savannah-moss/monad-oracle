@@ -6,3 +6,4 @@ typechain-types/
 .env
 deployed.json
 logs/
+wallets/
