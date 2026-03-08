@@ -59,6 +59,8 @@ contract SignalOracle is ISignalOracle, IAggregatorV3Interface {
 
     event SubscriptionActivated(address indexed subscriber, uint256 expiry);
     event OracleNodeUpdated(address indexed newNode);
+    event SubscriptionPriceUpdated(uint256 oldPrice, uint256 newPrice);
+    event PublicTrialExtended(uint256 newExpiry);
 
     // ---- Modifiers ---------------------------------------------
 
@@ -178,6 +180,10 @@ contract SignalOracle is ISignalOracle, IAggregatorV3Interface {
         uint256 base = currentExpiry > block.timestamp ? currentExpiry : block.timestamp;
         subscriptionExpiry[msg.sender] = base + 30 days;
         emit SubscriptionActivated(msg.sender, subscriptionExpiry[msg.sender]);
+        if (msg.value > subscriptionPrice) {
+            (bool refunded, ) = payable(msg.sender).call{value: msg.value - subscriptionPrice}("");
+            require(refunded, "Refund failed");
+        }
     }
 
     /// @notice Check if an address has active premium access
@@ -232,16 +238,20 @@ contract SignalOracle is ISignalOracle, IAggregatorV3Interface {
     }
 
     function setSubscriptionPrice(uint256 _price) external onlyOwner {
+        uint256 oldPrice = subscriptionPrice;
         subscriptionPrice = _price;
+        emit SubscriptionPriceUpdated(oldPrice, _price);
     }
 
     function extendPublicTrial(uint256 durationDays) external onlyOwner {
         uint256 current = subscriptionExpiry[address(0)];
         uint256 base = current > block.timestamp ? current : block.timestamp;
         subscriptionExpiry[address(0)] = base + (durationDays * 1 days);
+        emit PublicTrialExtended(subscriptionExpiry[address(0)]);
     }
 
     function withdraw() external onlyOwner {
-        payable(owner).transfer(address(this).balance);
+        (bool ok, ) = payable(owner).call{value: address(this).balance}("");
+        require(ok, "Withdraw failed");
     }
 }

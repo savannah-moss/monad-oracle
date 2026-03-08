@@ -125,8 +125,12 @@ async function handleRequest(request: any): Promise<any> {
         }
 
         case 'get_sector_signals': {
+          const VALID_SECTORS = ['routing_aggregation','mev_transaction_inclusion','rpc_data_infrastructure','perpetuals_infrastructure','wallet_execution_infrastructure','developer_tooling'];
           if (args?.sector) {
-            const { data } = await axios.get(`${API_BASE}/signals/${args.sector}`, { timeout: 10_000 });
+            if (!VALID_SECTORS.includes(args.sector)) {
+              return { error: { code: -32602, message: `Invalid sector. Valid values: ${VALID_SECTORS.join(', ')}` } };
+            }
+            const { data } = await axios.get(`${API_BASE}/signals/${encodeURIComponent(args.sector)}`, { timeout: 10_000 });
             return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
           }
           const { data } = await axios.get(`${API_BASE}/signals`, { timeout: 10_000 });
@@ -169,9 +173,15 @@ async function handleRequest(request: any): Promise<any> {
 // stdio transport
 process.stdin.setEncoding('utf8');
 let buffer = '';
+const MAX_BUFFER_BYTES = 1024 * 1024; // 1MB hard limit
 
 process.stdin.on('data', async (chunk: string) => {
   buffer += chunk;
+  if (buffer.length > MAX_BUFFER_BYTES) {
+    buffer = '';
+    process.stdout.write(JSON.stringify({ error: 'Buffer overflow — malformed input, resetting' }) + '\n');
+    return;
+  }
   const lines = buffer.split('\n');
   buffer = lines.pop() ?? '';
 

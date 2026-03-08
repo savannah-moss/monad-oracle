@@ -35,7 +35,7 @@ const Direction = { STABLE: 0, EXPANSION: 1, COOLING: 2 };
 
 // Load ABIs from compiled artifacts
 function loadAbi(contractName: string) {
-  const artifactPath = path.join(__dirname, `../../artifacts/contracts/${contractName}.sol/${contractName}.json`);
+  const artifactPath = path.join(__dirname, `../artifacts/contracts/${contractName}.sol/${contractName}.json`);
   return JSON.parse(fs.readFileSync(artifactPath, 'utf-8')).abi;
 }
 
@@ -96,8 +96,14 @@ function assessRegime(signals: SectorSignal[]): {
   if (stressed === 0) {
     return { regime: Regime.STAND_DOWN, description: 'All sectors stable. Baseline behavior.', reasoning: 'No deviation detected across any of the 6 monitored sectors.', persistedSessions: 0 };
   }
+  if (expanding >= 3) {
+    return { regime: Regime.ENTER, description: `${expanding} sectors expanding simultaneously.`, reasoning: 'Infrastructure-wide bullish shift detected. High-conviction entry signal.', persistedSessions: 1 };
+  }
+  if (cooling >= 3) {
+    return { regime: Regime.STAND_DOWN, description: `${cooling} sectors cooling simultaneously.`, reasoning: 'Infrastructure-wide risk-off detected. Not a trade entry.', persistedSessions: 1 };
+  }
   if (stressed >= 3) {
-    return { regime: Regime.ENTER, description: `${stressed} sectors deviating simultaneously.`, reasoning: 'Infrastructure-wide shift detected. High-conviction signal.', persistedSessions: 1 };
+    return { regime: Regime.WATCH_CLOSELY, description: `${expanding} expanding, ${cooling} cooling sectors.`, reasoning: 'Mixed infrastructure signals — expanding and cooling sectors detected. Monitor closely.', persistedSessions: 1 };
   }
   if (stressed >= 2) {
     return { regime: Regime.PREPARE, description: `${stressed} sectors showing deviation.`, reasoning: 'Multi-sector stress confirmed. Preparing for entry.', persistedSessions: 1 };
@@ -127,6 +133,27 @@ function getBeneficiaries(signals: SectorSignal[]): { symbol: string; rationale:
     if (!bySymbol[c.symbol] || c.confidence > bySymbol[c.symbol].confidence) bySymbol[c.symbol] = c;
   }
   return Object.values(bySymbol).sort((a, b) => b.confidence - a.confidence);
+}
+
+// ---- Alerting ---------------------------------------------
+
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN ?? '';
+const TELEGRAM_ALERT_CHAT = process.env.TELEGRAM_ALERT_CHAT ?? '5002714551';
+
+async function sendAlert(message: string): Promise<void> {
+  if (!TELEGRAM_BOT_TOKEN) {
+    console.error('[oracle-node] ALERT (no Telegram configured):', message);
+    return;
+  }
+  try {
+    await axios.post(
+      `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`,
+      { chat_id: TELEGRAM_ALERT_CHAT, text: `⚠️ Monad Oracle Alert\n\n${message}`, parse_mode: 'Markdown' },
+      { timeout: 10_000 }
+    );
+  } catch (err: any) {
+    console.error('[oracle-node] Telegram alert failed:', err.message);
+  }
 }
 
 // ---- On-chain submission -----------------------------------
@@ -159,24 +186,39 @@ async function submitToChain(
 
   console.log(`[oracle-node] Submitting round | regime: ${regime.regime} | ${signals.filter(s => s.direction !== 'stable').length} stressed sectors`);
 
-  const tx = await oracle.submitRound(
-    regime.regime,
-    regime.description,
-    regime.reasoning,
-    regime.persistedSessions,
-    contractSignals,
-    contractBeneficiaries
-  );
-
-  await tx.wait(1);
-  console.log(`[oracle-node] Round submitted: ${tx.hash}`);
-  return tx.hash;
+  // Retry with exponential backoff (3 attempts)
+  const MAX_RETRIES = 3;
+  for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    try {
+      const tx = await oracle.submitRound(
+        regime.regime,
+        regime.description,
+        regime.reasoning,
+        regime.persistedSessions,
+        contractSignals,
+        contractBeneficiaries
+      );
+      await tx.wait(1);
+      console.log(`[oracle-node] Round submitted: ${tx.hash}`);
+      return tx.hash;
+    } catch (err: any) {
+      const isLastAttempt = attempt === MAX_RETRIES;
+      console.error(`[oracle-node] Submit attempt ${attempt}/${MAX_RETRIES} failed:`, err.message);
+      if (isLastAttempt) {
+        await sendAlert(`Oracle round submission failed after ${MAX_RETRIES} attempts.\n\nError: ${err.message}\n\nManual intervention may be required.`);
+        throw err;
+      }
+      // Exponential backoff: 5s, 10s, 20s
+      await new Promise(r => setTimeout(r, 5_000 * Math.pow(2, attempt - 1)));
+    }
+  }
+  throw new Error('unreachable');
 }
 
 // ---- Pending feedback flusher ------------------------------
 
 async function flushPendingFeedback(feedbackContract: ethers.Contract): Promise<void> {
-  const localFeedbackPath = path.join(__dirname, '../../logs/feedback.json');
+  const localFeedbackPath = path.join(__dirname, '../logs/feedback.json');
   if (!fs.existsSync(localFeedbackPath)) return;
 
   const items = JSON.parse(fs.readFileSync(localFeedbackPath, 'utf-8'));
@@ -226,6 +268,22 @@ async function run(): Promise<void> {
 
   async function submitCycle() {
     try {
+      const balance = await provider.getBalance(signer.address);
+      const MIN_BALANCE = ethers.parseEther('0.05');
+      if (balance < MIN_BALANCE) {
+        const balStr = ethers.formatEther(balance);
+        console.error('[oracle-node] CRITICAL: Low wallet balance:', balStr, 'MONAD — skipping submission');
+        await sendAlert(`🔴 Oracle wallet critically low: *${balStr} MONAD*\n\nMinimum required: 0.05 MONAD\nWallet: \`${signer.address}\`\n\nOracle round submission skipped — please refund immediately.`);
+        return;
+      }
+      // Warn at 0.5 MONAD (before hitting critical)
+      const WARN_BALANCE = ethers.parseEther('0.5');
+      if (balance < WARN_BALANCE) {
+        const balStr = ethers.formatEther(balance);
+        console.warn('[oracle-node] WARNING: Oracle wallet balance low:', balStr, 'MONAD');
+        await sendAlert(`⚠️ Oracle wallet balance low: *${balStr} MONAD*\n\nWallet: \`${signer.address}\`\n\nConsider topping up soon.`);
+      }
+
       const signals     = await fetchSectorSignals();
       const regime      = assessRegime(signals);
       const beneficiaries = getBeneficiaries(signals);

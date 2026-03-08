@@ -84,6 +84,7 @@ contract FeedbackRegistry {
     ) external returns (uint256 feedbackId) {
         require(bytes(details).length > 0, "Details required");
         require(bytes(details).length <= 1000, "Details too long (max 1000 chars)");
+        require(_feedbackCount <= 500, "Feedback limit reached");
 
         _feedbackCount++;
         feedbackId = _feedbackCount;
@@ -122,27 +123,12 @@ contract FeedbackRegistry {
         return _feedbackCount;
     }
 
-    /// @notice Get top feedback by upvotes (simple linear scan - fine for low volume)
+    /// @notice Get feedback in storage order (sorting should be done off-chain by the caller)
     function getTopFeedback(uint256 limit) external view returns (Feedback[] memory) {
         uint256 count = _feedbackCount < limit ? _feedbackCount : limit;
         Feedback[] memory result = new Feedback[](count);
-
-        // Collect all, sort by upvotes (bubble sort - adequate for governance review)
-        Feedback[] memory all = new Feedback[](_feedbackCount);
-        for (uint256 i = 1; i <= _feedbackCount; i++) {
-            all[i - 1] = feedbacks[i];
-        }
-        for (uint256 i = 0; i < all.length; i++) {
-            for (uint256 j = i + 1; j < all.length; j++) {
-                if (all[j].upvotes > all[i].upvotes) {
-                    Feedback memory tmp = all[i];
-                    all[i] = all[j];
-                    all[j] = tmp;
-                }
-            }
-        }
         for (uint256 i = 0; i < count; i++) {
-            result[i] = all[i];
+            result[i] = feedbacks[i + 1];
         }
         return result;
     }

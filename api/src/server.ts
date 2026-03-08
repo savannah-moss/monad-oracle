@@ -3,6 +3,7 @@ import { ethers } from 'ethers';
 import * as path from 'path';
 import * as fs from 'fs';
 import { openApiSpec } from './openapi';
+import rateLimit from 'express-rate-limit';
 
 // ============================================================
 // SIGNAL ORACLE REST API
@@ -17,7 +18,7 @@ app.use(express.json());
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Subscriber');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Subscriber, X-Subscriber-Address');
   if (req.method === 'OPTIONS') { res.sendStatus(200); return; }
   next();
 });
@@ -26,7 +27,8 @@ app.use((req, res, next) => {
 const CONTRACT_ADDRESS   = process.env.SIGNAL_ORACLE_ADDRESS ?? '';
 const FEEDBACK_ADDRESS   = process.env.FEEDBACK_REGISTRY_ADDRESS ?? '';
 const MONAD_RPC          = process.env.MONAD_RPC ?? 'https://rpc.monad.xyz';
-const ORACLE_CHAIN_ID    = 41454;
+const ORACLE_CHAIN_ID    = parseInt(process.env.CHAIN_ID ?? '10143'); // 10143=testnet, 41454=mainnet
+const ORACLE_CHAIN_NAME  = process.env.CHAIN_NAME ?? 'Monad Testnet';
 
 let provider: ethers.JsonRpcProvider | null = null;
 let oracleContract: ethers.Contract | null = null;
@@ -37,10 +39,10 @@ function getContracts() {
   if (!provider && CONTRACT_ADDRESS) {
     provider = new ethers.JsonRpcProvider(MONAD_RPC);
     const oracleAbi = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '../../artifacts/contracts/SignalOracle.sol/SignalOracle.json'), 'utf-8')
+      fs.readFileSync(path.join(__dirname, '../artifacts/contracts/SignalOracle.sol/SignalOracle.json'), 'utf-8')
     ).abi;
     const feedbackAbi = JSON.parse(
-      fs.readFileSync(path.join(__dirname, '../../artifacts/contracts/FeedbackRegistry.sol/FeedbackRegistry.json'), 'utf-8')
+      fs.readFileSync(path.join(__dirname, '../artifacts/contracts/FeedbackRegistry.sol/FeedbackRegistry.json'), 'utf-8')
     ).abi;
     oracleContract  = new ethers.Contract(CONTRACT_ADDRESS, oracleAbi, provider);
     feedbackContract = new ethers.Contract(FEEDBACK_ADDRESS, feedbackAbi, provider);
@@ -53,7 +55,7 @@ function getContracts() {
 // Serve llms.txt — LLM site standard
 app.get('/llms.txt', (req, res) => {
   res.type('text/plain');
-  res.sendFile(path.join(__dirname, '../../.well-known/llms.txt'));
+  res.sendFile(path.join(__dirname, '../.well-known/llms.txt'));
 });
 
 // OpenAPI spec — agent framework auto-discovery
@@ -61,7 +63,7 @@ app.get('/openapi.json', (req, res) => res.json(openApiSpec));
 
 // ChatGPT/OpenAI plugin manifest
 app.get('/.well-known/ai-plugin.json', (req, res) => {
-  res.sendFile(path.join(__dirname, '../../.well-known/ai-plugin.json'));
+  res.sendFile(path.join(__dirname, '../.well-known/ai-plugin.json'));
 });
 
 // ---- Free Endpoints ----------------------------------------
@@ -87,14 +89,15 @@ app.get('/regime', async (req, res) => {
       freshness:   `updated ${Math.round(ageMs / 3_600_000)}h ago`,
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('[api] error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.get('/contract-info', (req, res) => {
   res.json({
     chainId:     ORACLE_CHAIN_ID,
-    chainName:   'Monad Mainnet',
+    chainName:   ORACLE_CHAIN_NAME,
     signalOracle:     CONTRACT_ADDRESS  || 'pending deployment',
     feedbackRegistry: FEEDBACK_ADDRESS || 'pending deployment',
     chainlinkCompatible: true,
@@ -118,15 +121,32 @@ app.get('/contract-info', (req, res) => {
 
 // ---- Premium Endpoints (trial / paid) ----------------------
 
-function checkAccess(req: express.Request, res: express.Response): boolean {
-  // TODO: verify subscriber address has active contract subscription
-  // For now, honor the trial period set at contract level
-  return true; // contract enforces access on-chain; API is a convenience layer
+// Returns true if access granted; false if it already sent a rejection response.
+async function verifyAccess(req: express.Request, res: express.Response, contract: ethers.Contract): Promise<boolean> {
+  const subscriberAddress = req.headers['x-subscriber-address'];
+  if (!subscriberAddress || typeof subscriberAddress !== 'string' || !ethers.isAddress(subscriberAddress)) {
+    res.status(401).json({ error: 'X-Subscriber-Address header missing or invalid Ethereum address' });
+    return false;
+  }
+  try {
+    const hasAccess: boolean = await contract.hasAccess(subscriberAddress);
+    if (!hasAccess) {
+      res.status(403).json({ error: 'No active subscription. Call subscribe() on the SignalOracle contract.' });
+      return false;
+    }
+  } catch (err) {
+    console.error('[api] error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+    return false;
+  }
+  return true;
 }
 
 app.get('/signals', async (req, res) => {
   const { oracleContract } = getContracts();
   if (!oracleContract) return res.json(notDeployedYet());
+
+  if (!await verifyAccess(req, res, oracleContract)) return;
 
   try {
     const signals = await oracleContract.latestSectorSignals();
@@ -144,13 +164,16 @@ app.get('/signals', async (req, res) => {
       })),
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('[api] error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.get('/signals/:sector', async (req, res) => {
   const { oracleContract } = getContracts();
   if (!oracleContract) return res.json(notDeployedYet());
+
+  if (!await verifyAccess(req, res, oracleContract)) return;
 
   const sectorNames = ['routing_aggregation','mev_transaction_inclusion','rpc_data_infrastructure','perpetuals_infrastructure','wallet_execution_infrastructure','developer_tooling'];
   const sectorId = sectorNames.indexOf(req.params.sector);
@@ -160,13 +183,16 @@ app.get('/signals/:sector', async (req, res) => {
     const s = await oracleContract.getSectorSignal(sectorId);
     res.json({ sectorId, sectorName: s.sectorName, direction: ['STABLE','EXPANSION','COOLING'][Number(s.direction)], notes: s.notes, timestamp: new Date(Number(s.timestamp) * 1000).toISOString() });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('[api] error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 app.get('/beneficiaries', async (req, res) => {
   const { oracleContract } = getContracts();
   if (!oracleContract) return res.json(notDeployedYet());
+
+  if (!await verifyAccess(req, res, oracleContract)) return;
 
   try {
     const regime = await oracleContract.latestRegime();
@@ -176,31 +202,62 @@ app.get('/beneficiaries', async (req, res) => {
       beneficiaries: beneficiaries.map((b: any) => ({ symbol: b.symbol, rationale: b.rationale, confidence: Number(b.confidence) })),
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('[api] error:', err);
+    res.status(500).json({ error: 'Internal server error' });
   }
 });
 
 // ---- Feedback Endpoints ------------------------------------
 
-app.post('/feedback', async (req, res) => {
+const feedbackLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many feedback submissions. Please wait a minute and try again.' },
+});
+
+const VALID_CATEGORIES = ['SIGNAL_ACCURACY','MISSING_SECTOR','DATA_SOURCE','TIMING','BENEFICIARY','GENERAL'];
+
+app.post('/feedback', feedbackLimiter, async (req, res) => {
   const { roundId = 0, category, sectorId = 255, details, suggestedFix = '', submitterAddress } = req.body;
   if (!details) return res.status(400).json({ error: 'details required' });
+  if (!category || !VALID_CATEGORIES.includes(category))
+    return res.status(400).json({ error: `category must be one of: ${VALID_CATEGORIES.join(', ')}` });
+  if (sectorId !== 255 && (typeof sectorId !== 'number' || sectorId < 0 || sectorId > 5))
+    return res.status(400).json({ error: 'sectorId must be 0-5 or 255 (not sector-specific)' });
+  if (details.length > 1000)
+    return res.status(400).json({ error: 'details too long (max 1000 chars)' });
 
   // Log feedback locally until contract is deployed + oracle node handles on-chain submission
-  const logPath = path.join(__dirname, '../../logs/feedback.json');
-  const log = fs.existsSync(logPath) ? JSON.parse(fs.readFileSync(logPath, 'utf-8')) : [];
+  const logPath = path.join(__dirname, '../logs/feedback.json');
+  let log: any[] = [];
+  if (fs.existsSync(logPath)) {
+    try {
+      log = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+    } catch {
+      log = [];
+    }
+  }
   const feedbackId = log.length + 1;
   log.push({ feedbackId, roundId, category, sectorId, details, suggestedFix, submitterAddress, timestamp: new Date().toISOString(), upvotes: 0 });
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
-  fs.writeFileSync(logPath, JSON.stringify(log, null, 2));
+  const tempPath = logPath + '.tmp';
+  fs.writeFileSync(tempPath, JSON.stringify(log, null, 2));
+  fs.renameSync(tempPath, logPath);
 
   res.json({ feedbackId, status: 'received', note: 'Logged locally — will be submitted on-chain at next oracle update.' });
 });
 
 app.get('/feedback', (req, res) => {
-  const logPath = path.join(__dirname, '../../logs/feedback.json');
+  const logPath = path.join(__dirname, '../logs/feedback.json');
   if (!fs.existsSync(logPath)) return res.json([]);
-  const log = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+  let log: any[] = [];
+  try {
+    log = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+  } catch {
+    log = [];
+  }
   const limit = Math.min(parseInt(req.query.limit as string ?? '10'), 100);
   res.json(log.sort((a: any, b: any) => b.upvotes - a.upvotes).slice(0, limit));
 });
